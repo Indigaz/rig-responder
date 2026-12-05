@@ -1,4 +1,72 @@
-// rig-responder v1.10 — board B (ESP32-S3-DevKitC-1) multi-protocol responder.
+// rig-responder v1.22 — board B (ESP32-S3-DevKitC-1) multi-protocol responder.
+//
+// v1.22: ISR DURATION SAMPLING — v1.21 field test: readback 8/10, temps
+// 1/10. Corruption signatures (9005... 0->1 late-sample, adjacent-bit
+// slips, DW cmd=59 = corrupted 0x55 matchROM) prove INTERMITTENT main-loop
+// lateness > 65us breaks the +20/+30us level sampling; A's onewire_temp
+// runs a 64-position search (192 slots = 3x exposure), which is why temps
+// failed far more often than readbacks. Fix: decode the slot DURATION in
+// the ISR at the rising edge (write-1 ~10us low, write-0 ~65us, reset
+// 480us; thresholds 40/300us) — hardware-stamped edges, immune to loop
+// latency. ALL bit sampling, command dispatch and state advancement moved
+// into dwGpioIsr/dwIsrDispatch; the main loop keeps logging (via s_evt*
+// flags), probe autostart, watchdogs and the presence release. GPIO
+// int_type NEGEDGE -> ANYEDGE; presence starts ISR-exact on reset release.
+//
+// v1.21: UART1 RX PULL-UP + NON-BURSTABLE ECHOES — v1.20 field test failed
+// 0/20 with ping present=False while B's console showed DW presence/reset:
+// B answered, ~150 ms late. Chain: A's GPIO43 floats outside uart mode ->
+// the (perfectly conducting) wire is an antenna -> B's RX, with no pull-up,
+// receives noise -> blocking ECHO bursts (delay(50)x3 = 150 ms each) -> a
+// 1-Wire transaction starting mid-burst finds the loop deaf: the ISR latches
+// the edge but dwSlavePoll cannot run, B misses the 480 us LOW window and
+// issues presence ms late (A samples at +70 us -> present=False).
+//  H1 internal pull-up on U1_RX after u1.begin(): floating RX rests at idle
+//     HIGH; A's driven UART TX overrides it normally.
+//  H2 PONG/ECHO bursts re-spaced to 1 ms granularity with an abort on
+//     s_fallPend || s_state != DW_IDLE — bounds the damage if noise ever
+//     returns and kills the self-sustaining echo loop. (A 50 ms-granular
+//     abort cannot save the FIRST transaction; H1 is the primary fix.)
+//
+// v1.20: FLUSH-LOG NON-BLOCKING + QUIET DIAG — with v1.19 in place the t4
+// repro still showed 1/10 corrupt readbacks and 5/10 "No DS18B20 device
+// found" on temps. Both trace to flushLog: a 32-byte Serial.write blocks
+// ~2.7 ms even when gated to idle; a flush started in a between-transaction
+// gap kept blocking while the master's NEXT transaction began (write-slot
+// sampling corrupted — repro iter 6), and on the temp flow (matchROM -> 0x44
+// -> conversion wait -> reset) the flush landed on the post-wait reset, so B
+// missed the 480 us LOW window and issued presence milliseconds late
+// ("No DS18B20 device found"). Fixes:
+//  G1 flushLog writes only Serial.availableForWrite() bytes — it can never
+//     block the loop.
+//  G2 STALE->IDLE / IRQ DEAD console logs moved to the diag ring (DUMP):
+//     they fire on every normal quiet gap and were the buffer's main filler.
+//
+// v1.19: 1-WIRE SLAVE ROBUSTNESS — four defect classes fixed, all observed
+// in the t4 spad write/readback corruption runs (B console "DW IRQ DEAD" /
+// "DW STALE->IDLE" storms; corrupt readbacks 90050FFFFFFF0202 and
+// 90010FFFFF7F0181; "No DS18B20 device found" on the follow-up transaction):
+//  F1 stale watchdog abandoned an active read-0 pull: STALE->IDLE forced
+//     DW_IDLE without releasing DQ, so B drove the line low through the
+//     master's NEXT reset (sampled as absent). It now clears s_readPull /
+//     s_writeEdge and calls dwRelease() on every stale recovery.
+//  F2 read-pull release was main-loop-only: a late loop() left B driving
+//     into the master's next slot edge; the ISR's own-edge guard dropped
+//     that edge, s_outPos stalled, and the 5 ms watchdog killed the read
+//     run mid-transaction. The ISR now releases any pull older than 25 us
+//     at the NEXT edge, before the guard (own-edge latency is 1-5 us,
+//     master slot spacing ~60 us, so only a master edge can be that stale).
+//     The main-loop 25 us release stays as a backup.
+//  F3 flushLog's quiet-guard used s_fallUs, which freezes while edges are
+//     ignored (B driving): a frozen stamp unlocked a 2.7 ms blocking
+//     Serial.write mid-transaction. New s_busActiveUs is stamped on EVERY
+//     ISR entry (ignored edges included) and gates the flush instead.
+//  F4 pollUart ran during active 1-Wire transactions: handleUartLine's
+//     ECHO/PONG paths block 150-500 ms (delay(50) x N) and the 200 us
+//     read budget alone can push a write-slot sample out of its window.
+//     pollUart now returns immediately unless s_state == DW_IDLE.
+//  F5 reset detection additionally requires !s_readPull, so an active
+//     read-0 pull can never be mistaken for a master reset pulse.
 //
 // v1.18: SPWRITE ACCUMULATOR FIXED — s_spwBytes (static) was never cleared
 // between 0x0F writes, so each new scratchpad write ORed its 8 bytes into
@@ -68,7 +136,7 @@ static uint32_t s_sqLast = 0;       // micros() of last square toggle
 static bool s_sqHi = false;         // current square half-cycle state
 static unsigned long s_lastT = 0;   // last mirror transition (ms)
 static uint8_t s_rom[8] = {0x28, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00};
-static uint8_t s_spad[9] = {0x80, 0x00, 0x0F, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00};
+static volatile uint8_t s_spad[9] = {0x80, 0x00, 0x0F, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00};  // v1.22: ISR-written
 
 // ---- deferred logging (no printf in ISR / 1-Wire hot path) ----
 static char s_logBuf[300];
@@ -185,7 +253,7 @@ static inline int dwLevel() {
 }
 
 // fwd: defined further down (used by the SPWRITE case before setup)
-static uint8_t crc8(const uint8_t* d, uint8_t n);
+static uint8_t crc8(const volatile uint8_t* d, uint8_t n);
 
 // ---- 1-Wire slave state machine (v1.8: A's actual command semantics) ----
 // A's flows (OneWireController + lib OneWire v2.3.8):
@@ -195,34 +263,57 @@ static uint8_t crc8(const uint8_t* d, uint8_t n);
 //   write sp: reset -> 0xCC -> 0x0F -> write 8 ; verify via 0xAA readback
 // Slot timing (master side):
 //   reset  : 480us low, release, presence sample @ +70us after release
-//   write  : bit1 = 10us low + release; bit0 = 65us low. We sample @ +20us.
+//   write  : bit1 = 10us low + release; bit0 = 65us low. v1.22: the ISR
+//            decodes the slot DURATION at the rising edge (<40us = 1, else
+//            0) — the old main-loop +20us level sample lost bits whenever
+//            the loop stalled past the slot window.
 //   read   : 3us low pulse then tri-state; A samples @ +13us -> 0 bits are
 //            pulled by the ISR, released by the main loop 25us after slot start.
 enum DWState { DW_IDLE = 0, DW_RESET_WAIT, DW_PRESENCE, DW_CMD,
                DW_ROMWRITE, DW_SPWRITE, DW_OUT, DW_SEARCH };
+// v1.22: DW_RESET_WAIT is no longer entered — the ISR issues presence
+// directly on the reset-release rising edge. The enum value is KEPT so the
+// state numbers in existing diag output stay stable.
 static volatile int s_state = DW_IDLE;
 static volatile uint32_t s_fallUs = 0;    // micros() of last falling edge (ISR)
 static volatile bool s_fallPend = false;
+// v1.19 F3: micros() of the last DQ ISR ENTRY (any edge, ignored ones
+// included). Guards (flushLog) use this instead of s_fallUs, which freezes
+// while the own-edge guard drops edges and could otherwise unlock a
+// mid-transaction log flush. Written only by dwGpioIsr; read only by the
+// main loop (32-bit volatile accesses are atomic on S3).
+static volatile uint32_t s_busActiveUs = 0;
 static volatile bool s_readPull = false;  // ISR is currently driving a read-0 bit
 static volatile uint32_t s_readPullUs = 0;
 static volatile uint32_t s_slotStart = 0;
 static volatile bool s_inSlot = false;
-static uint32_t s_presenceT0 = 0;
+static volatile uint32_t s_presenceT0 = 0;        // v1.22: ISR-written (presence pull)
 static volatile uint32_t s_resetReleaseUs = 0;  // micros() of last reset release (presence window)
 static volatile uint32_t s_isrGlitch = 0;       // glitch falling edges ignored in presence window
-static uint8_t s_cmd = 0;
-static uint8_t s_cmdBits = 0;
-static uint8_t s_matchRom[8];
-static uint32_t s_matchBits = 0;
-static uint8_t s_spwBytes[8];
-static uint32_t s_spwBits = 0;
-static uint8_t s_outCmd = 0;             // 0x33 / 0xAA / 0xBE
+// v1.22 duration sampling: arm flag (a master falling edge was seen; the
+// rising edge must decode dt and either fire presence or sample a write bit).
+static volatile bool s_masterFall = false;
+// v1.22 ISR->main event handoff (one flag per class; coalescing between
+// loop passes is cosmetic — bits and state are ISR-exact).
+static volatile bool s_evtCmd = false;
+static volatile uint8_t s_lastCmd = 0;
+static volatile bool s_evtPresence = false;
+static volatile bool s_evtMatch = false;
+static volatile bool s_matchOk = false;
+static volatile bool s_evtSpad = false;
+static volatile bool s_evtSearchDone = false;
+static volatile uint8_t s_cmd = 0;
+static volatile uint8_t s_cmdBits = 0;
+static volatile uint8_t s_matchRom[8];
+static volatile uint32_t s_matchBits = 0;
+static volatile uint8_t s_spwBytes[8];
+static volatile uint32_t s_spwBits = 0;
+static volatile uint8_t s_outCmd = 0;       // 0x33 / 0xAA / 0xBE
 static volatile uint32_t s_outPos = 0;   // bit position in current read run
-static uint32_t s_outTotal = 0;
+static volatile uint32_t s_outTotal = 0;
 static volatile uint32_t s_searchPos = 0;
 static volatile bool s_searchMatched = true;
 static volatile uint8_t s_searchPhase = 0;   // 0=read1 1=read2 2=write
-static volatile bool s_writeEdge = false;    // set by ISR on the write-slot falling edge
 
 static inline bool dwRomBit(uint32_t pos) {
   return (s_rom[pos / 8] >> (pos % 8)) & 0x01;
@@ -238,9 +329,11 @@ static bool dwOutBit(uint32_t pos) {
   return (b >> (pos % 8)) & 0x01;
 }
 
-static void dwDispatch(uint8_t cmd) {
-  logAppend("DW cmd="); logHex(cmd);
-  diag("c="); diagU(cmd); diag(" ");
+// v1.22: ISR-side command dispatch — pure state advancement, NO logging /
+// diag / String ops / task creation (those moved to the main loop via the
+// s_evt* flags). memset is replaced by manual loops: the accumulators are
+// volatile arrays and memset/memcmp would discard the qualifier.
+static IRAM_ATTR void dwIsrDispatch(uint8_t cmd) {
   s_inSlot = false;
   s_fallPend = false;
   s_cmd = 0;   // v1.10: clear accumulator — v1.9 ORed each byte into the
@@ -250,34 +343,30 @@ static void dwDispatch(uint8_t cmd) {
     case 0x33: s_outCmd = 0x33; s_outPos = 0; s_outTotal = 64; s_state = DW_OUT; break; // read ROM
     case 0xAA: s_outCmd = 0xAA; s_outPos = 0; s_outTotal = 64; s_state = DW_OUT; break; // read scratchpad
     case 0xBE: s_outCmd = 0xBE; s_outPos = 0; s_outTotal = 72; s_state = DW_OUT; break; // read scratchpad 9
-    case 0xCC: logAppend("DW cc"); s_state = DW_CMD; break;    // skip ROM: function command follows
+    case 0xCC: s_state = DW_CMD; break;    // skip ROM: function command follows
     case 0x44: s_state = DW_CMD; break;    // convert: no data
-    case 0x55: s_matchBits = 0; memset(s_matchRom, 0, sizeof s_matchRom); s_state = DW_ROMWRITE; break;  // match ROM: 8 bytes follow
-    case 0x0F: logAppend("DW 0f"); s_spwBits = 0;
-               /* v1.18: clear the per-byte accumulator — s_spwBytes is
-                  static and was never cleared between writes, so each new
-                  0x0F write ORed its bytes into the PREVIOUS write's
-                  contents (s_spwBytes |= new; DS18B20 write replaces).
-                  First write after boot worked by luck (OR with zero). */
-               memset(s_spwBytes, 0, sizeof s_spwBytes);
-               s_state = DW_SPWRITE; break;     // write scratchpad: 8 bytes follow
+    case 0x55:                                     // match ROM: 8 bytes follow
+      s_matchBits = 0;
+      for (int i = 0; i < 8; i++) s_matchRom[i] = 0;
+      s_state = DW_ROMWRITE;
+      break;
+    case 0x0F:                                     // write scratchpad: 8 bytes follow
+      /* v1.18: clear the per-byte accumulator — s_spwBytes is static and
+         was never cleared between writes, so each new 0x0F write ORed its
+         bytes into the PREVIOUS write's contents (DS18B20 write replaces). */
+      s_spwBits = 0;
+      for (int i = 0; i < 8; i++) s_spwBytes[i] = 0;
+      s_state = DW_SPWRITE;
+      break;
     case 0xF0:
     case 0xF5:
-      s_searchPos = 0; s_searchMatched = true; s_searchPhase = 0; s_writeEdge = false;
-      s_state = DW_SEARCH; break;
+      s_searchPos = 0; s_searchMatched = true; s_searchPhase = 0;
+      s_state = DW_SEARCH;
+      break;
     default:   s_state = DW_CMD; break;    // unknown: expect next command byte
   }
-  // diagnostic: auto-start the DQ waveform probe at the start of every
-  // search (captures the full 64-pair exchange on Core 0, main loop free).
-  // NOTE: must be Core 0 — this framework runs the user loop on Core 1,
-  // and a priority-2 probe on Core 1 starved the priority-1 loop task
-  // for the whole probe window (v1.9 freeze: mt fixed, st=4).
-  if ((cmd == 0xF0 || cmd == 0x33) && !s_probeActive) {
-    s_probeUs = 60000;
-    s_probeActive = true;
-    s_probeDone = false;
-    xTaskCreatePinnedToCore(dqProbeTask, "dqprobe", 2048, NULL, 2, NULL, 0);
-  }
+  s_lastCmd = cmd;
+  s_evtCmd = true;
 }
 
 // Global GPIO ISR: raw ETS_GPIO_INTR_SOURCE wiring (driver bypass, v1.7+).
@@ -293,48 +382,150 @@ void IRAM_ATTR dwGpioIsr(void *arg) {
   if (!(GPIO.pcpu_int & (1u << DW_PIN))) return;
   GPIO.status_w1tc = (1u << DW_PIN);
   s_irqTicks++;
-  // Ignore edges caused by B's own pulls (presence / read-0 bits): while
-  // B drives the line (OUTEN=1) the falling edge is B's own action.
-  if ((GPIO.enable & (1u << DW_PIN)) != 0) { s_isrIgnored++; return; }
   uint32_t now = (uint32_t)micros();
-  // Ignore glitch falling edges in the post-reset presence window: no valid
-  // command slot can start within ~150us of the reset release (A samples
-  // presence @ +70us). A spurious edge here (observed ~3us after release,
-  // a 100us L-pulse) was sampled as a data bit and shifted the byte
-  // assembly by one position (0x0F -> 0xCF).
-  if (s_resetReleaseUs && (int32_t)(now - s_resetReleaseUs) < 150) { s_isrGlitch++; return; }
-  // 1) drive read-0 bits / search read pairs NOW (latency-critical)
-  if (s_state == DW_OUT) {
-    if (s_outPos < s_outTotal && !dwOutBit(s_outPos)) {
-      dwPull();
-      s_readPull = true;
-      s_readPullUs = now;
-    }
-    s_outPos++;
-  } else if (s_state == DW_SEARCH && s_searchPhase != 2) {
-    bool bitOut;
-    if (s_searchPhase == 0) {        // read1: ROM bit (or 1 when defeated)
-      bitOut = s_searchMatched ? dwRomBit(s_searchPos) : true;
-    } else {                         // read2: complement (or 1 when defeated)
-      bitOut = s_searchMatched ? !dwRomBit(s_searchPos) : true;
-    }
-    if (!bitOut) {
-      dwPull();
-      s_readPull = true;
-      s_readPullUs = now;
-    }
-    s_searchPhase++;
-  } else if (s_state == DW_SEARCH && s_searchPhase == 2) {
-    // write slot falling edge: the main loop may now sample @ +20us.
-    // (s_slotStart is set to this edge in the bookkeeping below.)
-    s_writeEdge = true;
+  s_busActiveUs = now;   // v1.19 F3: bus-activity stamp, even for ignored edges
+  // v1.22b: stamp the LOW-period start on EVERY falling edge, ignored ones
+  // included. The rising-edge reset decode (dt >= 300us) must never see a
+  // stale stamp: a glitch-ignored slot edge used to leave s_fallUs at the
+  // previous reset, so that slot's release decoded as a phantom reset
+  // (field: presence storm + 0/10 readbacks).
+  if (((GPIO.in >> DW_PIN) & 1u) == 0) {
+    s_lastDt = now - s_fallUs;
+    s_fallUs = now;
   }
-  // 2) bookkeeping (not latency-critical)
-  s_lastDt = now - s_fallUs;
-  s_fallUs = now;
-  s_slotStart = now;
-  s_fallPend = true;
-  s_inSlot = true;
+  // v1.19 F2: release an expired read-0 pull at the NEXT edge instead of
+  // waiting for the main loop. A late loop() used to leave B driving into
+  // the master's next slot; that edge hit the own-edge guard below and was
+  // dropped -> s_outPos stalled -> the stale watchdog killed the read run.
+  // 25 us: own-pull edges reach the ISR 1-5 us after the pull, master slot
+  // spacing is ~60 us, so only a genuine master edge can be this stale.
+  // After dwRelease() the guard below reads OUTEN=0 and processes the edge.
+  if (s_readPull && (int32_t)(now - s_readPullUs) >= 25) {
+    s_readPull = false;
+    dwRelease();
+  }
+  // v1.22: ANYEDGE — both edges fire this ISR; direction from GPIO.in.
+  if (((GPIO.in >> DW_PIN) & 1u) == 0) {
+    // ---- falling edge ----
+    // Ignore edges caused by B's own pulls (presence / read-0 bits): while
+    // B drives the line (OUTEN=1) the falling edge is B's own action.
+    if ((GPIO.enable & (1u << DW_PIN)) != 0) { s_isrIgnored++; return; }
+    // Ignore glitch falling edges in the post-reset presence window (v1.9:
+    // a ~100us L-pulse ~3us after the release was sampled as a data bit and
+    // shifted byte assembly by one position, 0x0F -> 0xCF).
+    if (s_resetReleaseUs && (int32_t)(now - s_resetReleaseUs) < 150) { s_isrGlitch++; return; }
+    // v1.22 ARM RULE (evaluated BEFORE the drive chain mutates phase):
+    // arm rising-edge handling only where a master write slot or a reset
+    // can start. Search read slots (phase 0/1 at entry) must NOT arm —
+    // B's own read-0 release (25 us, dt < 40) would otherwise be decoded
+    // as a phantom write bit once the phase machine reached 2. IDLE/OUT
+    // arm so a reset release always yields presence, even if an OUT run
+    // has not been terminated by the main loop yet.
+    s_masterFall = (s_state == DW_IDLE || s_state == DW_OUT ||
+                    s_state == DW_CMD || s_state == DW_ROMWRITE ||
+                    s_state == DW_SPWRITE ||
+                    (s_state == DW_SEARCH && s_searchPhase == 2));
+    // 1) drive read-0 bits / search read pairs NOW (latency-critical:
+    // A samples @ +13us after its 3us pulse; every us of ISR work before
+    // the pull risks a missed sample)
+    if (s_state == DW_OUT) {
+      if (s_outPos < s_outTotal && !dwOutBit(s_outPos)) {
+        dwPull();
+        s_readPull = true;
+        s_readPullUs = now;
+      }
+      s_outPos++;
+    } else if (s_state == DW_SEARCH && s_searchPhase != 2) {
+      bool bitOut;
+      if (s_searchPhase == 0) {        // read1: ROM bit (or 1 when defeated)
+        bitOut = s_searchMatched ? dwRomBit(s_searchPos) : true;
+      } else {                         // read2: complement (or 1 when defeated)
+        bitOut = s_searchMatched ? !dwRomBit(s_searchPos) : true;
+      }
+      if (!bitOut) {
+        dwPull();
+        s_readPull = true;
+        s_readPullUs = now;
+      }
+      s_searchPhase++;
+    }
+    // 2) bookkeeping (not latency-critical; s_fallUs/s_lastDt are stamped
+    //    at ISR entry on every falling edge — v1.22b)
+    s_slotStart = now;
+    s_fallPend = true;
+    s_inSlot = true;
+  } else {
+    // ---- rising edge: v1.22 duration decode ----
+    uint32_t dt = now - s_fallUs;
+    if ((int32_t)dt >= 300) {
+      // Reset release — line was low >= 300us: presence NOW, armed or not.
+      // The armed-only check missed a real case (v1.22 field, run 2 temps):
+      // the master's reset pull can land while B's read-0 pull still holds
+      // the line low, so NO falling edge is seen; v1.21's level-based
+      // detection caught it via the stale s_fallUs. Own releases are always
+      // dt < 300 (presence hold ~100us, read-0 pull 25us), and a release
+      // landing while already in PRESENCE (main-loop lateness) is guarded.
+      s_masterFall = false;
+      s_fallPend = false;
+      s_inSlot = false;
+      if (s_state != DW_PRESENCE) {
+        dwPull();
+        s_presenceT0 = now;
+        s_resetReleaseUs = now;   // glitch window opens (falling edges ignored)
+        s_state = DW_PRESENCE;
+        s_evtPresence = true;
+      }
+      return;
+    }
+    if (!s_masterFall) return;   // own release / short untracked edge — ignore
+    s_masterFall = false;
+    s_fallPend = false;
+    s_inSlot = false;
+    // Slot release: write-1 ~ 10us low, write-0 ~ 65us low (v1.8 timing
+    // doc; probe HW/LW spacing ~60-70us). 40us sits in the dead band:
+    // ISR jitter is +-5us, master slot spacing ~60us.
+    bool bit = ((int32_t)dt) < 40;
+    switch (s_state) {
+      case DW_CMD:
+        s_cmd |= (uint8_t)(bit ? 1 : 0) << s_cmdBits;
+        if (++s_cmdBits >= 8) { s_cmdBits = 0; dwIsrDispatch(s_cmd); }
+        break;
+      case DW_ROMWRITE:
+        s_matchRom[s_matchBits / 8] |= (uint8_t)(bit ? 1 : 0) << (s_matchBits % 8);
+        if (++s_matchBits >= 64) {
+          bool ok = true;
+          for (int i = 0; i < 8; i++) if (s_matchRom[i] != s_rom[i]) { ok = false; break; }
+          s_matchOk = ok;
+          s_evtMatch = true;
+          s_state = ok ? DW_CMD : DW_IDLE;
+        }
+        break;
+      case DW_SPWRITE:
+        s_spwBytes[s_spwBits / 8] |= (uint8_t)(bit ? 1 : 0) << (s_spwBits % 8);
+        if (++s_spwBits >= 64) {
+          uint8_t tmp[8];
+          for (int i = 0; i < 8; i++) tmp[i] = s_spwBytes[i];
+          for (int i = 0; i < 8; i++) s_spad[i] = tmp[i];
+          s_spad[8] = crc8(tmp, 8);   // 0xBE read: crc8(0..7) == byte 8
+          s_state = DW_CMD;
+          s_evtSpad = true;
+        }
+        break;
+      case DW_SEARCH:
+        if (s_searchPhase == 2) {
+          if (bit != dwRomBit(s_searchPos)) s_searchMatched = false;
+          s_searchPos++;
+          s_searchPhase = 0;
+          if (s_searchPos >= 64) {
+            s_state = DW_IDLE;
+            s_evtSearchDone = true;
+          }
+        }
+        break;
+      default:
+        break;   // IDLE/OUT/PRESENCE: armed only for the reset branch above
+    }
+  }
 }
 
 static void flushLog() {
@@ -344,8 +535,19 @@ static void flushLog() {
   // 1-Wire retry storm starved loop(): the square degraded to ~20-50 Hz and
   // mirror transitions fell through the poll window. Chunking caps the
   // block at 2.7 ms and keeps it out of 1-Wire windows via the idle guard.
-  if (s_state == DW_IDLE && !s_readPull && (uint32_t)micros() - s_fallUs > 2000) {
+  // v1.19 F3: gate on s_busActiveUs (stamped on every ISR entry, ignored
+  // edges included) — s_fallUs freezes while own-edge guards drop edges and
+  // could unlock a blocking flush mid-transaction.
+  // v1.20 G1: even gated, a 32-byte Serial.write blocks ~2.7 ms; a flush
+  // started in an idle gap kept blocking while the master's NEXT transaction
+  // began (repro iter 6: write-slot sampling corrupted; battery: the v1.13
+  // starvation class re-armed). Write only what the TX buffer can take right
+  // now — flushLog can never block the loop.
+  if (s_state == DW_IDLE && !s_readPull && (uint32_t)micros() - s_busActiveUs > 2000) {
+    int avail = Serial.availableForWrite();
     int n = s_logLen < 32 ? s_logLen : 32;
+    if (n > avail) n = avail;
+    if (n <= 0) return;
     Serial.write((const uint8_t*)s_logBuf, n);
     memmove(s_logBuf, s_logBuf + n, (size_t)(s_logLen - n));
     s_logLen -= n;
@@ -395,93 +597,43 @@ static void dwSlavePoll() {
         s_state = DW_IDLE;
         s_inSlot = false;
         s_fallPend = false;
+        // v1.19 F1: never abandon a read-0 pull into IDLE — B would drive DQ
+        // low through the master's NEXT reset and be sampled as "no device".
+        s_readPull = false;
+        s_masterFall = false;   // v1.22: clear the ISR arm flag too
+        dwRelease();
         if (now - s_lastStaleLog > 100000) {
-          logAppend("DW STALE->IDLE ticks="); logUint(s_irqTicks);
+          // v1.20 G2: diag-ring only — this fires on every normal quiet gap
+          // after a transaction (e.g. a temp conversion wait); console-log
+          // volume was the flush storm's fuel. DUMP shows them when needed.
+          diag("\nSTALE->IDLE ticks="); diagU(s_irqTicks);
           s_lastStaleLog = now;
         }
       } else if (now - s_lastTickTime > 500 && now - s_lastDeadLog > 100000) {
-        // Genuine mid-transaction ISR stall: log, but rate-limit to
-        // 100 ms so logging can never starve the loop again.
-        logAppend("DW IRQ DEAD ticks="); logUint(s_irqTicks);
+        // Genuine mid-transaction ISR stall (v1.20 G2: diag-ring only,
+        // rate-limited to 100 ms so logging can never starve the loop).
+        diag("\nIRQ DEAD ticks="); diagU(s_irqTicks);
         s_lastDeadLog = now;
       }
     }
   }
 
-  // Reset detection (v1.9): any falling edge starts a LOW period. Write
-  // slots are <= 65us low, read slots ~3us. A valid reset is >= 480us low,
-  // but A releases at exactly 480us so a >=480us check races the release.
-  // The old >100us threshold tripped on the ~100us stray low pulse A emits
-  // 3us after the reset release — B treated it as a second reset and issued
-  // a spurious presence, shifting every subsequent byte by one bit
-  // (0x0F -> 0xCF). 300us sits safely in the dead band: well above the
-  // stray pulse, well below the reset release, so it fires reliably while
-  // the line is still LOW.
-  {
-    uint32_t now = (uint32_t)micros();
-    if ((s_state == DW_IDLE || s_state == DW_CMD || s_state == DW_ROMWRITE ||
-         s_state == DW_SPWRITE || s_state == DW_OUT || s_state == DW_SEARCH) &&
-        (int32_t)(now - s_fallUs) >= 300 && dwLevel() == LOW) {
-      // v1.14: a stuck-LOW line (last real edge >10ms ago — e.g. A left
-      // DQ driven low: DIO 'set' + 'mode hiz' does not release pins)
-      // re-fired this block every loop pass. The 300-char log buffer ran
-      // permanently full and dropped every other log line (SQUARE/MODE/
-      // AUDIT/STOP) while loop() slowed to ~10ms (1 kHz square degraded
-      // to ~48 Hz). Rate-limit the stuck case to one line per 200ms.
-      bool stuck = s_lastDt > 10000;
-      if (!stuck || (int32_t)(now - s_lastStuckLog) >= 200000) {
-        if (stuck) s_lastStuckLog = now;
-        bool outen = ((GPIO.enable & (1u << DW_PIN)) != 0);
-        logAppend("DW reset s="); logUint((uint32_t)s_state);
-        logAppend(" dt="); logUint(s_lastDt);
-        logAppend(" out="); logUint(outen ? 1 : 0);
-        logAppend(" pull="); logUint(s_readPull ? 1 : 0);
-        logAppend(" age="); logUint(s_readPull ? now - s_readPullUs : 0);
-        diag("F s="); diagU((uint32_t)s_state); diag(" dt="); diagU(s_lastDt);
-        diag(" o"); diagU(outen ? 1 : 0); diag(" p"); diagU(s_readPull ? 1 : 0);
-        diag(" a"); diagU(s_readPull ? now - s_readPullUs : 0); diag(" ");
-      }
-      s_inSlot = false;
-      s_readPull = false;
-      s_writeEdge = false;
-      dwRelease();
-      s_state = DW_RESET_WAIT;
-      s_slotStart = s_fallUs;
-    }
-  }
+  // v1.22: the main-loop reset-detection block is GONE — the ISR fires
+  // presence directly on the reset-release rising edge (dt >= 300us), which
+  // is both earlier and immune to loop latency. Stuck-LOW recovery is the
+  // stale watchdog's job (s_irqTicks frozen > 5ms -> IDLE + F1 release).
 
   // one fresh timestamp for the state machine; ISR-derived comparisons
   // (s_slotStart) use signed math to survive a few-us-future ISR stamp.
   uint32_t now = (uint32_t)micros();
   switch (s_state) {
-    case DW_IDLE: {
-      if (s_fallPend) {
-        s_fallPend = false;
-        s_slotStart = s_fallUs;
-        s_inSlot = true;
-        s_state = DW_RESET_WAIT;   // a reset is the only thing that starts from idle
-      }
+    case DW_IDLE:
+      // v1.22: reset detection + presence happen in the ISR (rising edge,
+      // dt >= 300us); nothing to absorb here.
       break;
-    }
-    case DW_RESET_WAIT: {
-      // Master drives low 480us then releases; presence must start as soon
-      // as we see the release (A samples at +70us after release).
-      if (dwLevel() == HIGH) {
-        s_inSlot = false;
-        dwPull();
-        s_presenceT0 = now;
-        s_resetReleaseUs = now;   // presence window opens (glitch filter)
-        logAppend("DW presence");
-        diag("P ");
-        s_state = DW_PRESENCE;
-      } else if ((int32_t)(now - s_slotStart) > 5000) {
-        s_inSlot = false;
-        s_state = DW_IDLE;         // line stuck low / no master
-      }
-      break;
-    }
     case DW_PRESENCE: {
-      // hold ~100us (spec 60-120us); A's sample at +70us lands inside it
+      // hold ~100us (spec 60-120us); A's sample at +70us lands inside it.
+      // v1.22: presence START is ISR-exact; only the release is main-loop.
       if (now - s_presenceT0 >= 100) {
         dwRelease();
         s_state = DW_CMD;
@@ -490,60 +642,9 @@ static void dwSlavePoll() {
       }
       break;
     }
-    case DW_CMD: {
-      // write_bit: bit1 = 10us low + release; bit0 = 65us low. Sample @ +20us.
-      if (s_fallPend) { s_fallPend = false; s_slotStart = s_fallUs; s_inSlot = true; }
-      if (s_inSlot && (int32_t)(now - s_slotStart) >= 20) {
-        uint32_t el = (int32_t)(now - s_slotStart) < 0 ? 0xFFFFFFFFu : (uint32_t)(now - s_slotStart);
-        bool outen = ((GPIO.enable & (1u << DW_PIN)) != 0);
-        s_cmd |= (uint8_t)(dwLevel() == HIGH ? 1 : 0) << s_cmdBits;
-        s_cmdBits++;
-        s_inSlot = false;
-        diag("cb"); diagU(s_cmdBits - 1); diag(" e="); diagU(el); diag(" o="); diagU(outen ? 1 : 0); diag(" i="); diagU(s_isrIgnored); diag("|");
-        if (s_cmdBits >= 8) { s_cmdBits = 0; dwDispatch(s_cmd); }
-      }
-      break;
-    }
-    case DW_ROMWRITE: {
-      // 0x55: master writes 8 ROM bytes (64 write slots)
-      if (s_fallPend) { s_fallPend = false; s_slotStart = s_fallUs; s_inSlot = true; }
-      if (s_inSlot && (int32_t)(now - s_slotStart) >= 20) {
-        s_matchRom[s_matchBits / 8] |= (uint8_t)((dwLevel() == HIGH ? 1 : 0) << (s_matchBits % 8));
-        s_matchBits++;
-        s_inSlot = false;
-        if (s_matchBits >= 64) {
-          bool ok = (memcmp(s_matchRom, s_rom, 8) == 0);
-          logAppend(ok ? "DW matchROM OK" : "DW matchROM no-match");
-          s_state = ok ? DW_CMD : DW_IDLE;  // matched: function follows; else silent
-        }
-      }
-      break;
-    }
-    case DW_SPWRITE: {
-      // 0x0F: master writes 8 scratchpad bytes (64 write slots).
-      // A verifies an EXACT readback of all 8 bytes (0xAA), so store
-      // verbatim; only byte 8 (0xBE scratchpad CRC) is recomputed.
-      if (s_fallPend) { s_fallPend = false; s_slotStart = s_fallUs; s_inSlot = true; }
-      if (s_inSlot && (int32_t)(now - s_slotStart) >= 30) {
-        s_spwBytes[s_spwBits / 8] |= (uint8_t)((dwLevel() == HIGH ? 1 : 0) << (s_spwBits % 8));
-        s_spwBits++;
-        s_inSlot = false;
-        if (s_spwBits > 0 && (s_spwBits % 8) == 0) {
-          // v1.13: per-byte detail goes to the diag ring only — logging all
-          // 8 bytes to the 300-char console buffer during a retry storm
-          // kept the buffer full and made flushLog starve loop().
-          diag("b"); diagU(s_spwBits / 8); diag(" "); diagU(s_spwBytes[s_spwBits / 8 - 1]); diag(" ");
-        }
-        if (s_spwBits >= 64) {
-          logAppend("DW spad written: ");
-          for (int i = 0; i < 8; i++) logHex(s_spwBytes[i]);
-          memcpy(s_spad, s_spwBytes, 8);
-          s_spad[8] = crc8(s_spad, 8);   // 0xBE read: crc8(0..7) == byte 8
-          s_state = DW_CMD;
-        }
-      }
-      break;
-    }
+    // v1.22: DW_CMD / DW_ROMWRITE / DW_SPWRITE bit accumulation, dispatch
+    // and completion all happen in the ISR (duration sampling on the rising
+    // edge); the main loop only processes the s_evt* flags after the switch.
     case DW_OUT: {
       // read slots: bits driven by the ISR; main loop terminates the run.
       if (s_outPos >= s_outTotal && !s_readPull) {
@@ -555,30 +656,49 @@ static void dwSlavePoll() {
       }
       break;
     }
-    case DW_SEARCH: {
-      // write slot: sample A's search bit @ +20us; a mismatch defeats us
-      // (subsequent read pairs answer 1/1 -> A ends the search).
-      if (s_inSlot && s_searchPhase == 2 && s_writeEdge && (int32_t)(now - s_slotStart) >= 30) {
-        bool w = (dwLevel() == HIGH);
-        bool rb = dwRomBit(s_searchPos);
-        diag("Wt pos="); diagU(s_searchPos); diag(" w="); diagU(w ? 1 : 0); diag(" rb="); diagU(rb ? 1 : 0); diag("|");
-        if (w != rb) s_searchMatched = false;
-        s_searchPos++;
-        s_searchPhase = 0;
-        s_inSlot = false;
-        s_writeEdge = false;
-        if (s_searchPos >= 64) {
-          logAppend("DW search done");
-          s_state = DW_IDLE;
-        }
-      }
-      break;
+    // v1.22: DW_SEARCH write-slot sampling happens in the ISR (the falling-
+    // edge phase machine is unchanged); DW_RESET_WAIT is no longer entered
+    // (the enum value is kept so diag state numbers stay stable).
+  }
+
+  // v1.22: ISR-completed events — logging + probe autostart HERE, AFTER the
+  // switch, so a logging stall can never delay the PRESENCE release. Main-
+  // loop latency is no longer timing-critical: bits are ISR-sampled with
+  // hardware edge stamps, so a slow pass only delays console text.
+  if (s_evtCmd) {
+    s_evtCmd = false;
+    logAppend("DW cmd="); logHex(s_lastCmd);
+    if (s_lastCmd == 0xCC) logAppend("DW cc");
+    if (s_lastCmd == 0x0F) logAppend("DW 0f");
+    // diagnostic: auto-start the DQ waveform probe at the start of every
+    // search (captures the full 64-pair exchange on Core 0, main loop free).
+    // NOTE: must be Core 0 — this framework runs the user loop on Core 1,
+    // and a priority-2 probe on Core 1 starved the priority-1 loop task
+    // for the whole probe window (v1.9 freeze: mt fixed, st=4).
+    if ((s_lastCmd == 0xF0 || s_lastCmd == 0x33) && !s_probeActive) {
+      s_probeUs = 60000;
+      s_probeActive = true;
+      s_probeDone = false;
+      xTaskCreatePinnedToCore(dqProbeTask, "dqprobe", 2048, NULL, 2, NULL, 0);
     }
   }
+  if (s_evtPresence) { s_evtPresence = false; logAppend("DW presence"); }
+  if (s_evtMatch) {
+    s_evtMatch = false;
+    logAppend(s_matchOk ? "DW matchROM OK" : "DW matchROM no-match");
+  }
+  if (s_evtSpad) {
+    s_evtSpad = false;
+    logAppend("DW spad written: ");
+    for (int i = 0; i < 8; i++) logHex(s_spwBytes[i]);
+  }
+  if (s_evtSearchDone) { s_evtSearchDone = false; logAppend("DW search done"); }
 }
 
 // ---- crc8 (DS18B20, poly 0x8C, LSB-first) ----
-static uint8_t crc8(const uint8_t* d, uint8_t n) {
+// v1.22: parameter is const volatile* — callers pass the volatile accumulators
+// (s_spad / s_spwBytes) directly; qualifier-adding is implicit for all others.
+static uint8_t crc8(const volatile uint8_t* d, uint8_t n) {
   uint8_t crc = 0;
   for (uint8_t i = 0; i < n; i++) {
     uint8_t b = d[i];
@@ -655,14 +775,31 @@ static void handleUartLine(String line) {
   } else if (line == "MODE") {
     logAppend(s_mirror ? "MODE=GPIO" : "MODE=UART");
   } else if (line == "PING") {
-    for (int i = 0; i < 10; i++) { u1.println("PONG"); delay(50); }
+    // v1.21 H2: 1 ms-granular spacing, aborting on any 1-Wire activity.
+    // The old delay(50) bursts were uninterruptible: a transaction starting
+    // mid-burst found B deaf until the burst ended (present=False, v1.20
+    // field test). Abort reuses the ISR-set s_fallPend / s_state — no new
+    // symbols. Battery UART steps run with DW idle -> full bursts.
+    for (int i = 0; i < 10 && !(s_fallPend || s_state != DW_IDLE); i++) {
+      u1.println("PONG");
+      for (int ms = 0; ms < 50 && !(s_fallPend || s_state != DW_IDLE); ms++) delay(1);
+    }
     logAppend("UART tx PONG x10");
   } else {
-    for (int i = 0; i < 3; i++) { u1.println("ECHO:" + line); delay(50); }
+    for (int i = 0; i < 3 && !(s_fallPend || s_state != DW_IDLE); i++) {
+      u1.println("ECHO:" + line);
+      for (int ms = 0; ms < 50 && !(s_fallPend || s_state != DW_IDLE); ms++) delay(1);
+    }
     logAppend("UART tx ECHO x3");
   }
 }
 static void pollUart() {
+  // v1.19 F4: never service UART1 during an active 1-Wire transaction —
+  // handleUartLine's ECHO/PONG paths block 150-500 ms (delay(50) x N) and
+  // the 200 us read budget alone can push a write-slot sample out of its
+  // window. Lines arriving mid-transaction are dropped; the master retries
+  // at a higher layer. Battery/MCP UART steps run with DW idle, unaffected.
+  if (s_state != DW_IDLE) return;
   if (s_mirror || u1.available() == 0) return;
   // v1.9: static buffer + strict 200us budget. The old String-per-byte form
   // (heap churn + millis-based 50ms budget) blocked the main loop for ms
@@ -954,7 +1091,11 @@ void setup() {
   // per-pin int_type + int_ena = BIT(0) (pro/app share one enable bit);
   // edge status latches in pcpu_int, cleared via status_w1tc.
   // esp_intr_alloc on the calling core (Core 0 / loopTask) -> no IPC at all.
-  GPIO.pin[DW_PIN].int_type = GPIO_INTR_NEGEDGE;
+  // v1.22: ANYEDGE — duration sampling needs BOTH edges (write-1 ~10us low
+  // vs write-0 ~65us low vs reset 480us is decoded at the rising edge from
+  // hardware stamps; the old +20/+30us main-loop level sampling lost bits
+  // whenever the loop stalled past the slot window).
+  GPIO.pin[DW_PIN].int_type = GPIO_INTR_ANYEDGE;
   GPIO.pin[DW_PIN].int_ena  = 1;              // GPIO_LL_INTR_ENA = BIT(0)
   GPIO.status_w1tc = (1u << DW_PIN);          // clear any pending status
   static intr_handle_t s_dwIntr = NULL;
@@ -963,6 +1104,14 @@ void setup() {
   if (dwErr != ESP_OK) Serial.printf("DW isr alloc failed: %d\n", dwErr);
 
   u1.begin(115200, SERIAL_8N1, U1_RX, U1_TX);
+  // v1.21 H1: internal pull-up on UART1 RX (pin 4), AFTER u1.begin so the
+  // direct register write wins over core init. The wire to A's GPIO43 floats
+  // whenever A is not in uart mode; without this the RX is a noise antenna
+  // (~17-51 garbage lines/s observed -> blocking ECHO storms -> late 1-Wire
+  // presence). Driven signals (A's UART TX) override the ~45k pull-up. The
+  // pull-up lives in the IO-MUX register and survives the console STOP/UART
+  // re-begins, so one call here covers the whole session.
+  gpio_ll_pullup_en(&GPIO, U1_RX);
   // NOTE: pin 15 (MIRROR_OUT) is owned by u1 (UART1 TX) from here on.
   // Do NOT pinMode/digitalWrite it in setup — that would not re-route the
   // GPIO matrix away from UART1 TX (v1.2 bug: pin stuck at UART idle level).
@@ -977,7 +1126,7 @@ void setup() {
   delay(5);
   Serial.printf("DQ idle level: %d (expect 1 = pull-up OK)\n", dwLevel());
 
-  Serial.println("RIG-RESPONDER v1.18 up");
+  Serial.println("RIG-RESPONDER v1.22 up");
   Serial.printf("ROM:");
   for (int i = 0; i < 8; i++) Serial.printf(" %02X", s_rom[i]);
   Serial.println();
