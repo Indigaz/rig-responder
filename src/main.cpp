@@ -1,4 +1,11 @@
-// rig-responder v1.22 — board B (ESP32-S3-DevKitC-1) multi-protocol responder.
+// rig-responder v1.24 — board B (ESP32-S3-DevKitC-1) multi-protocol responder.
+//
+// v1.24: RIGAP softAP moved to 192.168.5.1/24 (WiFi.softAPConfig before
+// softAP) — subnet separation from A's own AP default 192.168.4.1. Kills
+// the "ghost" class: A's lwIP keeps a poisoned 192.168.4.0/24 route after
+// `ap stop`, which used to zero the r5 uplink ping when B-AP shared the
+// subnet (plan §13.8 D5). r4/r5 parse B's confirm ip= dynamically.
+// v1.23: RIGAP console command (B = softAP bench uplink; inline notes only).
 //
 // v1.22: ISR DURATION SAMPLING — v1.21 field test: readback 8/10, temps
 // 1/10. Corruption signatures (9005... 0->1 late-sample, adjacent-bit
@@ -109,6 +116,7 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include <WiFi.h>
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -135,6 +143,7 @@ static bool s_square = false;       // 1 kHz square wave on MIRROR_OUT (GPIO)
 static uint32_t s_sqLast = 0;       // micros() of last square toggle
 static bool s_sqHi = false;         // current square half-cycle state
 static unsigned long s_lastT = 0;   // last mirror transition (ms)
+static bool s_rigapOn = false;      // v1.23: RIGAP softAP active (Wi-Fi AP role)
 static uint8_t s_rom[8] = {0x28, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00};
 static volatile uint8_t s_spad[9] = {0x80, 0x00, 0x0F, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00};  // v1.22: ISR-written
 
@@ -1051,6 +1060,48 @@ static void pollConsole() {
       uint32_t t = (uint32_t)s_wf[i * 3] | ((uint32_t)s_wf[i * 3 + 1] << 8);
       Serial.print(t); Serial.print(' '); Serial.println((int)s_wf[i * 3 + 2]);
     }
+  } else if (line.startsWith("RIGAP")) {
+    // v1.23 Wi-Fi AP role (plan §13): RIGAP on <ssid> <pass> / RIGAP off.
+    // B hosts a throwaway-password softAP so A's STA can join for the
+    // credential-free r4/r5 uplink tests. The password is NEVER printed
+    // (confirm strings carry ssid/ip/heap only). Console line cap is 63
+    // chars: "RIGAP on " + ssid + " " + pass must fit (battery fixture = 36).
+    String toks[4];
+    int nt = bpTokens(line, 6, toks, 4);
+    if (nt < 1) { Serial.println("RIGAP: bad args"); return; }
+    String op = toks[0];
+    if (op == "off") {
+      if (!s_rigapOn) { Serial.println("RIGAP: not on"); return; }
+      WiFi.softAPdisconnect(true);
+      WiFi.mode(WIFI_OFF);
+      s_rigapOn = false;
+      Serial.println("RIGAP: off");
+    } else if (op == "on") {
+      if (nt < 3) { Serial.println("RIGAP: bad args"); return; }
+      String ssid = toks[1];
+      String pass = toks[2];
+      if (ssid.length() < 1 || ssid.length() > 32) { Serial.println("RIGAP: bad ssid"); return; }
+      if (pass.length() < 8 || pass.length() > 63) { Serial.println("RIGAP: bad pass (8-63 for WPA2)"); return; }
+      if (s_rigapOn) WiFi.softAPdisconnect(true);  // idempotent restart
+      WiFi.mode(WIFI_AP);
+      // v1.24 (plan §13.8 D5): subnet separation -- A's own AP runs at the
+      // firmware default 192.168.4.1 and leaves a poisoned 192.168.4.0/24
+      // route/netif state in lwIP after `ap stop` (the "ghost": join+DHCP
+      // still work, unicast ICMP to the gateway dies 0/3 time -1 ms).
+      // Putting B's softAP on 192.168.5.0/24 removes any route overlap, so
+      // the ghost cannot poison the uplink regardless of A's session state.
+      WiFi.softAPConfig(IPAddress(192, 168, 5, 1), IPAddress(192, 168, 5, 1),
+                        IPAddress(255, 255, 255, 0));
+      if (!WiFi.softAP(ssid.c_str(), pass.c_str())) { Serial.println("RIGAP: on failed"); return; }
+      s_rigapOn = true;
+      char rb[96];
+      snprintf(rb, sizeof(rb), "RIGAP: on ssid=%s ip=%s heap=%lu",
+               ssid.c_str(), WiFi.softAPIP().toString().c_str(),
+               (unsigned long)ESP.getFreeHeap());
+      Serial.println(rb);
+    } else {
+      Serial.println("RIGAP: bad args");
+    }
   }
 }
 
@@ -1126,7 +1177,7 @@ void setup() {
   delay(5);
   Serial.printf("DQ idle level: %d (expect 1 = pull-up OK)\n", dwLevel());
 
-  Serial.println("RIG-RESPONDER v1.22 up");
+  Serial.println("RIG-RESPONDER v1.24 up");
   Serial.printf("ROM:");
   for (int i = 0; i < 8; i++) Serial.printf(" %02X", s_rom[i]);
   Serial.println();
