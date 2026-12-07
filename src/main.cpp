@@ -1,4 +1,21 @@
-// rig-responder v1.24 — board B (ESP32-S3-DevKitC-1) multi-protocol responder.
+// rig-responder v1.25 — board B (ESP32-S3-DevKitC-1) multi-protocol responder.
+//
+// v1.25: SPI SLAVE ROLE (plan 2026-12-06_spi-tier-design) — console-activated
+// "SPI on"/"SPI off" (RIGAP pattern). FSPI slave CS=10 SCK=12 MISO=13 MOSI=11,
+// SPI_MODE0, queue 1, RDID preset protocol (0x9F -> 12 34 56, 1-round lag).
+// The pins are WIRED (A GPIO9/8/7/4 <-> B 11/13/12/10), so the role is
+// mutually exclusive with 1-Wire (GPIO11) + mirror-in (GPIO10): "SPI on"
+// suspends both (ISR off, pull-ups off, mirror->UART1 restore); "SPI off"
+// runs spiSlave.end() + a 20 ms settle (end() vs the task's 5 s queue-receive
+// race) + spiRestoreRoles(). Service model: ESP32SPISlave 0.6.9 BACKGROUND
+// arming — queue() + trigger(SPI_ARM_MS=500) re-armed every loop cycle,
+// results harvested via numTransactionsCompleted()/numBytesReceived() (n==0 =
+// arming timeout, ignored). loop() never blocks on SPI; bounded arming keeps
+// end() responsive (~0.1 %/burst re-arm gap accepted). A 20 ms settle after
+// begin() covers the task's queue-creation race (trigger() peeks a mailbox the
+// task creates). No per-word logging (console-spam discipline; the battery
+// verifies via A-side rx_hex). Boot state = dormant (v1.24 behavior); DW and
+// mirror-in are DOWN while the role is on.
 //
 // v1.24: RIGAP softAP moved to 192.168.5.1/24 (WiFi.softAPConfig before
 // softAP) — subnet separation from A's own AP default 192.168.4.1. Kills
@@ -94,6 +111,8 @@
 //   I2C    SDA=8 SCL=9  slave @0x50, 16-byte register file (pointer protocol)
 //   1-Wire DQ=11        open-drain slave (raw-register pull/release, ISR-safe)
 //   GPIO   MIRROR_IN=10 (A GPIO4 wire) -> MIRROR_OUT=15 (A GPIO44 wire)
+//   SPI    CS=10 SCK=12 MISO=13 MOSI=11 slave @SPI_MODE0 (console "SPI on/off";
+//          v1.25: mutually exclusive with DQ + mirror-in; RDID preset, 1-round lag)
 //
 // v1.6 changes (vs v1.5):
 //  - I2C: Wire.begin(addr, sda, scl, freq) — the 4-arg SLAVE form. v1.5 used
@@ -123,6 +142,7 @@
 #include "soc/gpio_struct.h"
 #include "soc/interrupts.h"
 #include "hal/gpio_ll.h"
+#include <ESP32SPISlave.h>   // v1.25: SPI slave role (single-TU statics: safe)
 
 // ---- pin / address constants ----
 static const uint8_t U1_RX = 4;
@@ -831,6 +851,122 @@ static void pollUart() {
   }
 }
 
+// ---- SPI slave role (v1.25): console-activated; mutually exclusive with ----
+// ---- 1-Wire (GPIO11) + mirror-in (GPIO10) -- see the v1.25 header notes. ----
+static const uint8_t SPI_CS = 10;
+static const uint8_t SPI_SCK = 12;
+static const uint8_t SPI_MISO = 13;
+static const uint8_t SPI_MOSI = 11;
+static const uint32_t SPI_ARM_MS = 500;        // bounded arming window (ms)
+static const uint32_t SPI_INIT_SETTLE_MS = 20; // post-begin task settle (ms)
+static const uint32_t SPI_END_SETTLE_MS = 20;  // post-end cleanup settle (ms)
+static ESP32SPISlave spiSlave;
+static bool s_spiOn = false;   // loop-context only; never ISR-touched
+static uint8_t s_spiTx[4];     // response preset (tx_buffer of every arming)
+static uint8_t s_spiRx[4];     // received word (rx_buffer; the library task
+                               // writes it on completion, harvest reads it
+                               // after the result-queue handoff -- the FreeRTOS
+                               // queue ops order the write before the read)
+
+// Prototype semantics verbatim: tx[0] = 0xFF (cmd-phase MISO the master
+// ignores while writing); RDID 0x9F -> 12 34 56, anything else -> zeros.
+// 1-round lag: this sets the response for the NEXT armed transaction.
+static void spiPresetResponse(uint8_t cmd) {
+  s_spiTx[0] = 0xFF;
+  if (cmd == 0x9F) {
+    s_spiTx[1] = 0x12; s_spiTx[2] = 0x34; s_spiTx[3] = 0x56;
+  } else {
+    s_spiTx[1] = 0x00; s_spiTx[2] = 0x00; s_spiTx[3] = 0x00;
+  }
+}
+
+// Restore DW + mirror-in to their post-setup state. Shared by spiRoleOff and
+// the spiRoleOn failure path. MIRROR_OUT/u1/square are untouched (pin 15 is
+// not an SPI pin); the mirror-active UART1 restore happens in spiRoleOn's
+// suspend step instead.
+static void spiRestoreRoles() {
+  // 1-Wire: open drain (OUTEN off, data 1, pull-up on) + ISR re-enabled.
+  pinMode(DW_PIN, OUTPUT);
+  GPIO.out_w1ts    = (1u << DW_PIN);
+  GPIO.enable_w1tc = (1u << DW_PIN);
+  gpio_ll_pullup_en(&GPIO, DW_PIN);
+  // Defensive re-set of the setup() value (the SPI window must not have
+  // disturbed the pin-mux interrupt config).
+  GPIO.pin[DW_PIN].int_type = GPIO_INTR_ANYEDGE;
+  GPIO.pin[DW_PIN].int_ena  = 1;
+  GPIO.status_w1tc = (1u << DW_PIN);   // clear anything pending from the window
+  // Mirror-in: INPUT_PULLUP (matches setup()).
+  pinMode(MIRROR_IN, INPUT_PULLUP);
+}
+
+// Suspend DW + mirror-in, then begin the FSPI slave. Returns false when the
+// library task cannot be created (roles are restored before returning).
+static bool spiRoleOn() {
+  if (s_spiOn) return true;   // caller guards; idempotent
+  // a. Suspend 1-Wire (pin 11 = SPI MOSI): ISR off FIRST, then force idle.
+  //    An ISR already in flight when int_ena clears could write state after
+  //    the force (us-scale window; the bus is idle during battery SPI steps);
+  //    dwSlavePoll's stale watchdog self-heals any residue.
+  GPIO.pin[DW_PIN].int_ena = 0;
+  s_state = DW_IDLE;
+  s_readPull = false;
+  s_masterFall = false;
+  dwRelease();
+  gpio_ll_pullup_dis(&GPIO, DW_PIN);
+  // b. Suspend mirror-in (pin 10 = SPI CS). If the mirror was active, restore
+  //    UART1 first (the console "UART" command's pattern: pin 15 back to TX).
+  if (s_mirror) {
+    s_mirror = false;
+    digitalWrite(MIRROR_OUT, LOW);
+    u1.begin(115200, SERIAL_8N1, U1_RX, U1_TX);
+  }
+  gpio_ll_pullup_dis(&GPIO, MIRROR_IN);
+  // c. Begin the FSPI slave (task + driver init happen inside the library).
+  spiSlave.setQueueSize(1);
+  spiSlave.setDataMode(SPI_MODE0);
+  if (!spiSlave.begin(FSPI, SPI_SCK, SPI_MISO, SPI_MOSI, SPI_CS)) {
+    spiRestoreRoles();
+    return false;
+  }
+  // d. Settle: the priority-5 library task creates the queues (trigger() peeks
+  //    the in-flight mailbox); 20 ms guarantees they exist before the first
+  //    spiServicePoll re-arm.
+  vTaskDelay(pdMS_TO_TICKS(SPI_INIT_SETTLE_MS));
+  // e. RDID default preset; role active.
+  memset(s_spiTx, 0, sizeof(s_spiTx));
+  memset(s_spiRx, 0, sizeof(s_spiRx));
+  spiPresetResponse(0x9F);
+  s_spiOn = true;
+  return true;
+}
+
+// Stop the role: end() the library task (bounded arming keeps it responsive:
+// the task checks the end notification after every <=SPI_ARM_MS cycle), settle
+// for the end()-timeout/cleanup race, then restore DW + mirror-in.
+static void spiRoleOff() {
+  if (!s_spiOn) return;
+  s_spiOn = false;
+  spiSlave.end();
+  vTaskDelay(pdMS_TO_TICKS(SPI_END_SETTLE_MS));
+  spiRestoreRoles();
+}
+
+// Main-loop service (never blocks): harvest completed words, then re-arm.
+// n == 0 from numBytesReceived() is the arming-timeout result (idle gap) --
+// ignored. Phantom words (CS floating) harvest like any word: cmd=0x00 ->
+// preset zeros, exactly what the lag-exact battery assertions expect.
+static void spiServicePoll() {
+  if (!s_spiOn) return;
+  while (spiSlave.numTransactionsCompleted() > 0) {
+    size_t n = spiSlave.numBytesReceived();
+    if (n > 0) spiPresetResponse(s_spiRx[0]);
+  }
+  if (spiSlave.numTransactionsInFlight() == 0) {
+    spiSlave.queue(s_spiTx, s_spiRx, 4);
+    spiSlave.trigger(SPI_ARM_MS);
+  }
+}
+
 // ---- console (CH340 UART0) control: SQUARE / STOP / GPIO / AUDIT ----
 static bool s_audit = false;
 static uint32_t s_auditEnd = 0;
@@ -1102,6 +1238,25 @@ static void pollConsole() {
     } else {
       Serial.println("RIGAP: bad args");
     }
+  } else if (line.startsWith("SPI")) {
+    // v1.25 SPI slave role: "SPI on" / "SPI off" (no arguments; extra tokens
+    // ignored). Confirms carry the pin map only -- no credentials involved.
+    String toks[2];
+    int nt = bpTokens(line, 3, toks, 2);
+    if (nt < 1) { Serial.println("SPI: bad args"); return; }
+    String op = toks[0];
+    if (op == "off") {
+      if (!s_spiOn) { Serial.println("SPI: not on"); return; }
+      spiRoleOff();
+      Serial.println("SPI: off");
+    } else if (op == "on") {
+      if (s_spiOn) { Serial.println("SPI: already on"); return; }
+      if (!spiRoleOn()) { Serial.println("SPI: on failed"); return; }
+      Serial.printf("SPI: on cs=%d sck=%d miso=%d mosi=%d\n",
+                    SPI_CS, SPI_SCK, SPI_MISO, SPI_MOSI);
+    } else {
+      Serial.println("SPI: bad args");
+    }
   }
 }
 
@@ -1177,7 +1332,7 @@ void setup() {
   delay(5);
   Serial.printf("DQ idle level: %d (expect 1 = pull-up OK)\n", dwLevel());
 
-  Serial.println("RIG-RESPONDER v1.24 up");
+  Serial.println("RIG-RESPONDER v1.25 up");
   Serial.printf("ROM:");
   for (int i = 0; i < 8; i++) Serial.printf(" %02X", s_rom[i]);
   Serial.println();
@@ -1204,6 +1359,7 @@ void loop() {
   // delayed the sample past the slot, misreading consecutive write bytes
   // as HIGH (write-sp / scan failures).
   dwSlavePoll();
+  spiServicePoll();   // v1.25: harvest/re-arm the SPI slave role (no-op when off)
   s_loopStage = 1;
   pollUart();
   s_loopStage = 2;
