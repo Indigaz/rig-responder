@@ -6,8 +6,9 @@ Board **B** of the rig: board A runs the
 [ESP32-Bit-Pirate](https://github.com/geo-tp/ESP32-Bit-Pirate) firmware and
 this firmware plays the target - the I2C slave its master tools probe, the
 1-Wire DS18B20 its temperature tools read, the UART peer its console driver
-talks to, the GPIO mirror its drive tests witness, and (since v1.23) the
-Wi-Fi access point its station tools join.
+talks to, the GPIO mirror its drive tests witness, (since v1.23) the Wi-Fi
+access point its station tools join, and (since v1.25) the SPI slave its
+master tools transfer against.
 
 Every behavior is a *known-answer* target: the protocol battery in
 bitpirate-mcp derives each checked value from a write this firmware made
@@ -32,10 +33,17 @@ Cross-connects to board A (XIAO ESP32S3), all verified conducting:
 | GPIO mirror in | GPIO10 | GPIO4 (A4) |
 | GPIO mirror out / square / UART1 TX | GPIO15 | GPIO44 (D7) |
 | UART1 RX | GPIO4 | GPIO43 (D6) |
+| SPI SCK | GPIO12 | GPIO7 (D8) |
+| SPI MISO | GPIO13 | GPIO8 (D9) |
+| SPI MOSI | GPIO11 | GPIO9 (D10) - shared wire with 1-Wire DQ |
+| SPI CS | GPIO10 | GPIO4 (D3) - shared wire with mirror-in |
 
-The rig wiring diagram's SPI rows (B12/B13 <-> A7/A8) are **inert** for this
-firmware - it contains no SPI-slave code; the SPI gauntlet runs against a
-separate `spi-slave` firmware.
+The rig wiring diagram's SPI rows are **active since v1.25**: the
+console-activated SPI-slave role (`SPI on`/`SPI off`) serves them. Because
+GPIO11 (shared with 1-Wire DQ) and GPIO10 (shared with mirror-in) cannot be
+remapped, the role is **mutually exclusive** with those two: `SPI on`
+suspends them, `SPI off` restores them (see below). The old always-on
+`spi-slave` prototype firmware is retired.
 
 ## Firmware roles
 
@@ -52,6 +60,9 @@ separate `spi-slave` firmware.
 - **1 kHz square wave** - `SQUARE` drives GPIO15 for scope/measure steps.
 - **Wiring audit** - `AUDIT` liveness-probes the cross-connects.
 - **RIGAP Wi-Fi softAP** (v1.23/v1.24) - see below.
+- **SPI slave** (v1.25) - console-activated FSPI slave on CS=10 / SCK=12 /
+  MISO=13 / MOSI=11, SPI_MODE0; serves the RDID preset protocol the battery's
+  spi tier and the bidirectional gauntlet transfer against. See below.
 
 ## Console commands
 
@@ -71,6 +82,8 @@ Line-based, 115200 baud; one command per line.
 | `WFDUMP` | print the captured DQ waveform (one transition per line) |
 | `RIGAP on <ssid> <pass>` | start the bench-uplink softAP (below) |
 | `RIGAP off` | tear it down |
+| `SPI on` | activate the SPI-slave role (suspends 1-Wire + mirror-in) |
+| `SPI off` | deactivate it; 1-Wire + mirror-in are restored |
 
 ## RIGAP - Wi-Fi bench uplink (v1.23/v1.24)
 
@@ -93,6 +106,30 @@ join B for credential-free uplink tests (bitpirate-mcp battery steps r4/r5):
   A benign `wifi_init_default: netstack cb reg failed` log line may appear on
   teardown - harmless.
 
+## SPI slave role (v1.25)
+
+`SPI on` arms an FSPI slave (hideakitai/ESP32SPISlave 0.6.9, SPI2) and prints
+`SPI: on cs=10 sck=12 miso=13 mosi=11`; `SPI off` tears it down (`SPI: off`).
+Boot state is dormant - the role is never active unless asked.
+
+- **Protocol**: 4-byte words, SPI_MODE0, queue depth 1. The master sends a
+  command word; the slave answers **in the same word** (1-round lag): it emits
+  the response preset computed from the *previous* command. `0x9F` (RDID)
+  presets `12 34 56`; anything else presets zeros. tx[0] is always `0xFF`
+  (command phase). Repeat a command to read its response.
+- **Mutual exclusion**: SPI MOSI = GPIO11 (shared with 1-Wire DQ) and SPI CS =
+  GPIO10 (shared with mirror-in) are fixed by the wiring, so `SPI on`
+  suspends the 1-Wire ISR and the mirror-in (restoring UART1 first if the
+  mirror was active); `SPI off` restores both to their post-boot state.
+- **Service model**: background arming - every loop cycle harvests completed
+  transactions and re-arms (`queue` + `trigger(500 ms)`), so `loop()` never
+  blocks on SPI and `SPI off` stays responsive. 20 ms settles around
+  begin()/end() cover the library task's queue-creation/teardown races.
+- **Validation**: bitpirate-mcp battery spi tier (x1-x9: role fixtures,
+  open/config/transfer/close, the deterministic RDID proof, and a 1-Wire
+  presence regression after teardown) and the bidirectional gauntlet's
+  b-spi-on/b-spi-off steps. No per-word logging (console-spam discipline).
+
 ## Build & flash
 
 ```bash
@@ -101,22 +138,24 @@ pio run -e rig-responder -t upload \
       --upload-port /dev/ttyACM0                  # flash (CH340)
 ```
 
-Boot banner: `RIG-RESPONDER v1.24 up`.
+Boot banner: `RIG-RESPONDER v1.25 up`.
 
 ## Integration
 
 Target side of `scripts/protocol_battery.py` in
-[bitpirate-mcp](https://github.com/Indigaz/bitpirate-mcp) - 104 steps
-(console 31 + radio 12 + mcp 61) across the two boards. Latest validated
-run: 103/103 + 1 known limitation (scan finds no APs in the bench
-environment), exit 0; the r4/r5 ladder joins this firmware's RIGAP softAP and
-pings the gateway (3/3, 0% loss, 2 ms median).
+[bitpirate-mcp](https://github.com/Indigaz/bitpirate-mcp) - 113 steps
+(console 31 + radio 12 + mcp 61 + spi 9) across the two boards. Latest
+validated run (2026-12-07): **113/113, 0 known, exit 0**; the r4/r5 ladder
+joins this firmware's RIGAP softAP and pings the gateway (3/3, 0% loss, 4 ms
+median), and the spi tier transfers RDID over this firmware's SPI-slave role.
 
 ## Safety notes
 
 Bench-only firmware: the console has **no authentication** - anyone with the
 USB serial port can drive every role above. RIGAP passwords are throwaway per
-session and never persisted. Not intended for production use.
+session and never persisted. The SPI role answers with a fixed public preset
+(RDID `12 34 56`) - no secrets, no real flash attached. Not intended for
+production use.
 
 ## Credits
 
